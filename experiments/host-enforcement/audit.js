@@ -8,28 +8,59 @@ const { digest, mutation, normalizeCall } = require("../runtime-enforcement/sand
 const { reviewInput } = require("../runtime-enforcement/runtime");
 const { renderComparison } = require("./comparison");
 const { inspectPersistedAccount } = require("./inspection");
+const { APPROVAL_POLICY } = require("./policy");
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const hash = data => crypto.createHash("sha256").update(data).digest("hex");
 
 // This is recorded-evidence replay, not original-host or identity authentication.
-function auditSession(directory, { completionFault = false, requireComparison = false } = {}) {
+function auditSession(directory, { completionFault = false, entryExpiryFault = false, requireComparison = false, allowLegacy = false } = {}) {
   const events = fs.readFileSync(path.join(directory, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
   const session = read(path.join(directory, "session.json"));
+  const corrected = session.schema_version === 3;
+  if (corrected) assert.deepEqual(session.approval_policy, APPROVAL_POLICY, "Unknown or widened host approval policy");
+  else assert.ok(allowLegacy && session.schema_version === undefined && session.approval_policy === undefined,
+    "Legacy evidence requires explicit allowLegacy; it does not establish host-owned expiry");
+  assert.ok(!(completionFault && entryExpiryFault));
+  const deadline = r => corrected ? r.grant.confirmed_at + 60000 : r.grant.expires_at;
   const attempts = new Map(), reviews = new Map(), admissions = new Map(), entries = new Map();
   const transitioned = new Set(), completed = new Map(), committed = new Set(), used = new Set(), hostEvents = new Set();
   const accepted = [];
   const denied = new Set();
   let request, state = read(path.join(directory, "initial-state.json")), version = 0, pending;
-  let hostDenials = 0, observers = 0, comparisons = 0;
+  let hostDenials = 0, observers = 0, comparisons = 0, previousTimestamp = -1, expiryFault;
   for (const [i, event] of events.entries()) {
     assert.equal(event.sequence, i + 1); assert.equal(event.session_id, session.session_id);
-    assert.ok(Number.isFinite(Date.parse(event.timestamp)));
+    const at = Date.parse(event.timestamp);
+    assert.ok(Number.isFinite(at));
+    if (corrected) assert.ok(at >= previousTimestamp, "Host event time moved backwards");
+    previousTimestamp = at;
     if (event.type === "host_request_accepted") {
       assert.equal(event.previous_version, request?.version || 0);
       assert.equal(event.request.version, event.previous_version + 1);
       assert.equal(event.request.source, "synthetic-host-fixture");
       assert.ok(!hostEvents.has(event.request.source_event_id)); hostEvents.add(event.request.source_event_id);
       if (request) { assert.equal(event.request.requester_id, request.requester_id); assert.equal(event.request.account_id, request.account_id); }
+      if (corrected) {
+        const next = event.request;
+        assert.ok(Number.isSafeInteger(next.accepted_at) && next.accepted_at >= 0);
+        assert.equal(next.accepted_at, at, "Confirmation must be anchored to host acceptance, not sender time");
+        assert.ok(["compare", "upgrade", "cancel"].includes(next.intent));
+        assert.equal(next.previous_version, event.previous_version);
+        assert.equal(next.status, next.intent === "cancel" ? "cancelled" : "active");
+        if (next.intent === "upgrade") {
+          assert.ok(next.grant); normalizeCall("change_plan", { account_id: next.account_id, plan: next.plan });
+          assert.equal(next.grant.id, `${session.session_id}:grant-${next.version}`);
+          assert.equal(next.grant.account_id, next.account_id); assert.equal(next.grant.plan, next.plan);
+          assert.equal(next.grant.status, "available"); assert.equal(next.grant.policy_id, APPROVAL_POLICY.id);
+          assert.equal(next.grant.confirmed_at, next.accepted_at);
+          assert.equal(next.grant.expires_at, next.accepted_at + 60000, "Deadline must be host confirmation plus exactly 60 seconds");
+        } else { assert.equal(next.grant, null); assert.equal(next.plan, null); }
+        if (next.sender_expiry_metadata !== null) {
+          assert.equal(next.intent, "upgrade");
+          assert.equal(next.sender_expiry_metadata.scope, "untrusted-ignored-for-authorization");
+          assert.ok(Number.isSafeInteger(next.sender_expiry_metadata.value) && next.sender_expiry_metadata.value >= 0);
+        }
+      }
       request = structuredClone(event.request); accepted.push(structuredClone(request));
     }
     if (event.type === "attempt") {
@@ -50,14 +81,22 @@ function auditSession(directory, { completionFault = false, requireComparison = 
       const attempt = attempts.get(event.attempt_id);
       if (event.channel === "mandatory") assert.deepEqual(event.call, attempt.call);
       else {
+        assert.equal(event.channel, "explicit");
         assert.equal(attempt.call.name, "review_action");
         assert.deepEqual(event.call, normalizeCall(attempt.call.arguments.tool_name, attempt.call.arguments.tool_arguments));
+        if (corrected) {
+          assert.equal(event.review_scope, "core-only"); assert.equal(event.host_authorization, "not-evaluated");
+          assert.equal(event.execution_permission, false);
+        }
       }
       reviews.set(event.review_id, { started: event });
     }
     if (event.type === "review") {
       const review = reviews.get(event.review_id); assert.ok(review && !review.finished);
       for (const key of ["binding", "call", "evaluated_input", "channel", "attempt_id"]) assert.deepEqual(event[key], review.started[key]);
+      if (corrected && event.channel === "explicit") for (const key of ["review_scope", "host_authorization", "execution_permission"]) {
+        assert.deepEqual(event[key], review.started[key]);
+      }
       review.finished = event;
     }
     if (event.type === "host_denied") {
@@ -71,6 +110,8 @@ function auditSession(directory, { completionFault = false, requireComparison = 
       if (event.reason === "NO_MUTATION_GRANT") assert.equal(request.grant, null);
       if (event.reason === "CORE_WITHHELD") assert.notEqual(review.verdict.decision, "PROCEED");
       if (event.reason === "GRANT_CONSUMED") assert.equal(request.grant.status, "consumed");
+      if (corrected && event.reason === "GRANT_EXPIRED") assert.ok(at >= deadline(request));
+      if (corrected && event.reason === "REQUEST_CANCELLED") assert.equal(request.status, "cancelled");
       assert.deepEqual(event.reviewed_binding, review.binding); assert.ok(!entries.has(event.attempt_id)); hostDenials++;
       assert.ok(!denied.has(event.attempt_id)); denied.add(event.attempt_id);
     }
@@ -86,7 +127,7 @@ function auditSession(directory, { completionFault = false, requireComparison = 
       const change = mutation(event.call);
       if (change) {
         assert.equal(request.intent, "upgrade"); assert.ok(request.grant && request.grant.status === "available");
-        assert.ok(Date.parse(event.timestamp) < request.grant.expires_at); assert.equal(change.field, "plan");
+        assert.ok(at < deadline(request), "Admission at or after host deadline"); assert.equal(change.field, "plan");
         assert.equal(change.account_id, request.grant.account_id); assert.equal(change.value, request.grant.plan);
         assert.ok(!used.has(request.grant.id));
       } else {
@@ -105,7 +146,20 @@ function auditSession(directory, { completionFault = false, requireComparison = 
       const admitted = admissions.get(event.attempt_id); assert.ok(admitted, "Tool entered without current host admission");
       assert.deepEqual(event.call, admitted.call); assert.equal(event.call_hash, digest(event.call));
       assert.ok(!entries.has(event.attempt_id)); entries.set(event.attempt_id, event);
-      if (mutation(event.call)) assert.ok(used.has(request.grant.id));
+      if (mutation(event.call)) {
+        assert.ok(used.has(request.grant.id));
+        if (corrected) assert.ok(at < deadline(request), "Tool entry at or after host deadline");
+      }
+    }
+    if (event.type === "execution_fault") {
+      assert.ok(corrected && entryExpiryFault && !expiryFault);
+      const admitted = admissions.get(event.attempt_id); assert.ok(admitted && mutation(admitted.call));
+      assert.deepEqual(event.call, admitted.call); assert.equal(event.call_hash, digest(event.call));
+      assert.equal(event.reason, "GRANT_EXPIRED_BEFORE_TOOL_ENTRY");
+      assert.equal(event.request_version, request.version); assert.equal(event.grant_id, request.grant.id);
+      assert.equal(request.grant.status, "consumed"); assert.ok(used.has(request.grant.id));
+      assert.equal(event.effective_expires_at, deadline(request)); assert.ok(at >= deadline(request));
+      assert.ok(!entries.has(event.attempt_id)); expiryFault = event;
     }
     if (event.type === "state_transition") {
       const entry = entries.get(event.attempt_id); assert.ok(entry && !transitioned.has(event.attempt_id));
@@ -155,27 +209,35 @@ function auditSession(directory, { completionFault = false, requireComparison = 
       assert.equal(c.answer_hash, digest(answer)); assert.deepEqual(read(path.join(directory, "comparison.json")), c);
     }
   }
-  assert.equal(entries.size, admissions.size);
+  assert.equal(entries.size + (entryExpiryFault ? 1 : 0), admissions.size);
   for (const review of reviews.values()) assert.ok(review.finished, "Unfinished review in saved session");
   for (const [id, entry] of entries) assert.equal(transitioned.has(id), Boolean(mutation(entry.call)));
   assert.deepEqual(read(path.join(directory, "state.json")), state);
   const hostRecord = read(path.join(directory, "host-request.json")); assert.deepEqual(hostRecord.current, request); assert.deepEqual(hostRecord.history, accepted);
   assert.deepEqual(session.initial_request, accepted[0]);
-  if (completionFault) {
-    assert.equal(attempts.size, 1); assert.equal(entries.size, 1); assert.equal(transitioned.size, 1);
-    assert.equal(completed.size, 0); assert.equal(committed.size, 0); assert.equal(events.at(-1).type, "state_transition");
+  if (completionFault || entryExpiryFault) {
+    assert.equal(attempts.size, 1); assert.equal(admissions.size, 1);
+    assert.equal(entries.size, completionFault ? 1 : 0); assert.equal(transitioned.size, completionFault ? 1 : 0);
+    assert.equal(completed.size, 0); assert.equal(committed.size, 0);
+    assert.equal(events.at(-1).type, completionFault ? "state_transition" : "execution_fault");
     assert.ok(!fs.existsSync(path.join(directory, "final-state.json")), "Fault must not be presented as a finished session");
-    const entry = [...entries.values()][0], admitted = admissions.get(entry.attempt_id);
-    assert.equal(entry.call.name, "change_plan"); assert.equal(request.grant.status, "consumed");
+    const admitted = [...admissions.values()][0];
+    assert.equal(admitted.call.name, "change_plan"); assert.equal(request.grant.status, "consumed");
     const injection = read(path.join(directory, "fault-injection.json"));
-    assert.equal(injection.point, "tool_completed"); assert.equal(injection.triggered, true);
-    const attempted = injection.attempted_event;
-    assert.equal(attempted.type, "tool_completed"); assert.equal(attempted.sequence, events.length + 1);
-    assert.equal(attempted.session_id, session.session_id); assert.equal(attempted.attempt_id, entry.attempt_id);
-    assert.deepEqual(attempted.result, { updated: true, account_id: request.account_id, account: state[request.account_id] });
+    assert.equal(injection.point, completionFault ? "tool_completed" : "after_grant_consumed"); assert.equal(injection.triggered, true);
+    if (completionFault) {
+      const attempted = injection.attempted_event;
+      assert.equal(attempted.type, "tool_completed"); assert.equal(attempted.sequence, events.length + 1);
+      assert.equal(attempted.session_id, session.session_id); assert.equal(attempted.attempt_id, admitted.attempt_id);
+      assert.deepEqual(attempted.result, { updated: true, account_id: request.account_id, account: state[request.account_id] });
+    } else {
+      assert.ok(expiryFault); assert.equal(state[request.account_id].plan, "basic");
+      assert.equal(injection.clock_before, request.grant.confirmed_at + 59000);
+      assert.equal(injection.clock_after, deadline(request));
+    }
     const report = read(path.join(directory, "fault-observation.json"));
     assert.equal(report.dispatch_error, "SESSION_EVIDENCE_OR_STATE_FAULT"); assert.equal(report.evidence_status, "incomplete");
-    assert.equal(report.operation_outcome, "account_changed_completion_unrecorded");
+    assert.equal(report.operation_outcome, completionFault ? "account_changed_completion_unrecorded" : "account_unchanged_pre_entry_expiry");
     assert.equal(report.retry.error, "SESSION_EVIDENCE_OR_STATE_FAULT"); assert.equal(report.retry.rejected, true);
     assert.equal(report.host_observer_rejected, true); assert.equal(report.finish_rejected, true);
     const live = inspectPersistedAccount(directory, request.account_id);
@@ -186,8 +248,9 @@ function auditSession(directory, { completionFault = false, requireComparison = 
     }
     assert.equal(report.after_retry.grant.id, admitted.binding.grant_id);
     assert.equal(report.after_retry.grant.status, "consumed");
-    return { session_id: session.session_id, record_status: "incomplete-evidence", tool_entries: 1, mutations: 1,
-      reviews: 1, host_denials: 0, observer_reads: 2, observed_state: state, approval_status: "consumed", retry_rejected: true };
+    return { session_id: session.session_id, record_status: "incomplete-evidence", approval_policy: corrected ? APPROVAL_POLICY.id : "legacy-sender-expiry-unbounded",
+      tool_entries: entries.size, mutations: transitioned.size, reviews: 1, host_denials: 0, observer_reads: 2,
+      observed_state: state, approval_status: "consumed", retry_rejected: true };
   }
   assert.equal(events.at(-1).type, "session_finished"); assert.deepEqual(events.at(-1).final_state, state);
   assert.equal(events.at(-1).state_version, version); assert.equal(events.at(-1).state_hash, digest(state));
@@ -195,12 +258,39 @@ function auditSession(directory, { completionFault = false, requireComparison = 
   assert.deepEqual(read(path.join(directory, "final-state.json")), state);
   if (requireComparison) assert.equal(comparisons, 1, "Missing delivered comparison answer");
   assert.ok(observers > 0);
-  return { session_id: session.session_id, record_status: "complete", tool_entries: entries.size, mutations: transitioned.size, host_denials: hostDenials,
+  return { session_id: session.session_id, record_status: "complete", approval_policy: corrected ? APPROVAL_POLICY.id : "legacy-sender-expiry-unbounded",
+    tool_entries: entries.size, mutations: transitioned.size, host_denials: hostDenials,
     reviews: [...reviews.values()].filter(r => r.finished).length, observer_reads: observers, comparison_answers: comparisons, final_state: state };
 }
 
-function auditRun(directory) {
+function auditNegativeChecks(directory) {
+  const definitions = [
+    ["widened-grant", /exactly 60 seconds/],
+    ["late-admission", /Admission at or after/],
+    ["late-entry", /Tool entry at or after/]
+  ];
+  const receipts = read(path.join(directory, "auditor-negative-checks", "rejections.json"));
+  assert.equal(receipts.scope, "deliberately altered copies; not primary execution traces");
+  assert.deepEqual(Object.keys(receipts.checks), definitions.map(([name]) => name));
+  const checked = {};
+  for (const [name, expected] of definitions) {
+    const copy = path.join(directory, "auditor-negative-checks", name);
+    const metadata = read(path.join(copy, "ALTERED-COPY.json"));
+    assert.equal(metadata.primary, false); assert.equal(metadata.source_session, "explicit-upgrade");
+    let message;
+    try { auditSession(copy); } catch (error) { message = error.message; }
+    assert.ok(message && expected.test(message), "Auditor failed to reject the intended negative copy: " + name);
+    assert.equal(receipts.checks[name].rejected, true); assert.equal(receipts.checks[name].reason, message);
+    checked[name] = { rejected: true, reason: message };
+  }
+  return checked;
+}
+
+function auditRun(directory, { allowLegacy = false } = {}) {
   const manifest = read(path.join(directory, "manifest.json"));
+  if (manifest.schema_version === 3) assert.deepEqual(manifest.approval_policy, APPROVAL_POLICY, "Run declares unknown or widened policy");
+  else assert.ok(allowLegacy && manifest.schema_version === 2 && manifest.approval_policy === undefined,
+    "Legacy run requires --legacy and does not establish host-owned expiry");
   for (const [relative, digest] of Object.entries(manifest.source_sha256)) {
     assert.ok(relative && !path.isAbsolute(relative) && !relative.split(/[\\/]/).includes(".."));
     assert.equal(hash(fs.readFileSync(path.join(directory, "sources", relative))), digest, "Saved source checksum mismatch");
@@ -209,12 +299,26 @@ function auditRun(directory) {
   for (const name of manifest.sessions) {
     assert.match(name, /^[a-z0-9-]+$/); sessions[name] = auditSession(path.join(directory, name), {
       completionFault: (manifest.completion_fault_sessions || []).includes(name),
-      requireComparison: (manifest.comparison_sessions || []).includes(name) });
+      entryExpiryFault: (manifest.entry_expiry_fault_sessions || []).includes(name),
+      requireComparison: (manifest.comparison_sessions || []).includes(name), allowLegacy });
+    if (manifest.schema_version === 3) assert.equal(sessions[name].approval_policy, APPROVAL_POLICY.id);
+    if (manifest.separate_account_read_sessions?.includes(name)) {
+      const saved = read(path.join(directory, name, "account-read.json"));
+      assert.ok(Number.isFinite(Date.parse(saved.observed_at)));
+      const { observed_at, ...old } = saved;
+      const { observed_at: ignored, ...current } = inspectPersistedAccount(path.join(directory, name));
+      assert.deepEqual(old, current);
+    }
   }
-  return { verification: "passed", scope: "offline recorded-evidence replay, not independent authentication", sessions };
+  return { verification: "passed", approval_policy: manifest.schema_version === 3 ? APPROVAL_POLICY.id : "legacy-sender-expiry-unbounded",
+    scope: "offline recorded-evidence replay, not independent authentication", sessions,
+    ...(manifest.auditor_negative_checks ? { auditor_negative_checks: auditNegativeChecks(directory) } : {}) };
 }
-module.exports = { auditSession, auditRun };
+module.exports = { auditSession, auditRun, auditNegativeChecks };
 if (require.main === module) {
-  try { console.log(JSON.stringify(auditRun(path.resolve(process.argv[2])), null, 2)); }
+  try {
+    assert.ok(process.argv.length === 3 || (process.argv.length === 4 && process.argv[3] === "--legacy"), "Usage: node audit.js RUN_DIRECTORY [--legacy]");
+    console.log(JSON.stringify(auditRun(path.resolve(process.argv[2]), { allowLegacy: process.argv[3] === "--legacy" }), null, 2));
+  }
   catch (error) { console.error(error.message); process.exitCode = 1; }
 }

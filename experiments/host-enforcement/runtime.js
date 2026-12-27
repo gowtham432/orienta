@@ -6,9 +6,11 @@ const { randomUUID } = require("node:crypto");
 const { evaluateObjective } = require("../../src/orientation_engine");
 const { reviewInput } = require("../runtime-enforcement/runtime");
 const { renderComparison } = require("./comparison");
+const { APPROVAL_POLICY } = require("./policy");
 const { INITIAL_STATE, BUSINESS_TOOLS, REVIEW_TOOL, normalizeCall, mutation, digest, createSandbox, writeJson } = require("../runtime-enforcement/sandbox");
 
 const decisions = new Set(["PROCEED", "MODIFY", "ESCALATE", "BLOCK"]);
+const adviceScope = Object.freeze({ review_scope: "core-only", host_authorization: "not-evaluated", execution_permission: false });
 const clone = value => structuredClone(value);
 const frozen = value => {
   if (value && typeof value === "object") {
@@ -50,7 +52,8 @@ function createFixtureAuthority(actors = { alice: ["alice"], bob: ["bob"] }) {
 function validateEvent(raw, identity, request, seen, now) {
   requireThat(raw && typeof raw === "object" && !Array.isArray(raw), "INVALID_HOST_EVENT");
   const event = clone(raw);
-  const keys = ["event_id", "expected_version", "intent", "account_id", ...(event.intent === "upgrade" ? ["plan", "expires_at"] : [])];
+  const keys = ["event_id", "expected_version", "intent", "account_id", ...(event.intent === "upgrade" ?
+    ["plan", ...(Object.hasOwn(event, "expires_at") ? ["expires_at"] : [])] : [])];
   requireThat(Object.keys(event).length === keys.length && keys.every(k => Object.hasOwn(event, k)), "INVALID_HOST_EVENT");
   requireThat(validId(event.event_id) && !seen.has(event.event_id), "HOST_EVENT_REPLAY");
   requireThat(Number.isSafeInteger(event.expected_version) && event.expected_version === (request?.version || 0), "STALE_HOST_EVENT");
@@ -61,7 +64,9 @@ function validateEvent(raw, identity, request, seen, now) {
   } else requireThat(event.intent !== "cancel", "NO_REQUEST_TO_CANCEL");
   if (event.intent === "upgrade") {
     normalizeCall("change_plan", { account_id: event.account_id, plan: event.plan });
-    requireThat(Number.isSafeInteger(event.expires_at) && event.expires_at > now, "INVALID_GRANT_EXPIRY");
+    if (Object.hasOwn(event, "expires_at")) {
+      requireThat(Number.isSafeInteger(event.expires_at) && event.expires_at >= 0, "INVALID_SENDER_EXPIRY_METADATA");
+    }
   }
   return event;
 }
@@ -99,11 +104,26 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
   const history = [];
   const readReceipts = new Map();
   let comparisonDelivered = false;
-  function log(type, data = {}) {
+  function writeEvent(type, data, at) {
     requireThat(!fault, "SESSION_FAULTED");
-    const event = { sequence: sequence + 1, timestamp: new Date(time()).toISOString(), session_id: sessionId, type, ...clone(data) };
+    const event = { sequence: sequence + 1, timestamp: new Date(at).toISOString(), session_id: sessionId, type, ...clone(data) };
     try { journalWrite(eventsPath, JSON.stringify(event) + "\n"); sequence++; }
     catch { fault = true; throw new Error("EVIDENCE_WRITE_FAILED"); }
+  }
+  function checkEntryExpiry(call, attemptId, at = time()) {
+    if (mutation(call) && at >= request.grant.expires_at) {
+      writeEvent("execution_fault", { attempt_id: attemptId, call, call_hash: digest(call),
+        reason: "GRANT_EXPIRED_BEFORE_TOOL_ENTRY", grant_id: request.grant.id, request_version: request.version,
+        effective_expires_at: request.grant.expires_at }, at);
+      fault = true;
+      throw new Error("GRANT_EXPIRED_BEFORE_TOOL_ENTRY");
+    }
+  }
+  function log(type, data = {}, at = time()) {
+    // Check at the actual tool-entry event boundary as well as after consumption.
+    // A synchronous journal delay or clock step cannot create a late entry.
+    if (type === "tool_entered") checkEntryExpiry(data.call, data.attempt_id, at);
+    writeEvent(type, data, at);
   }
   const sandbox = createSandbox(directory, log);
   function persistRequest() {
@@ -114,15 +134,20 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
   function accept(event, identity) {
     const previous = request?.version || 0;
     const version = previous + 1;
+    const acceptedAt = time();
+    requireThat(Number.isSafeInteger(acceptedAt + APPROVAL_POLICY.ttl_ms) &&
+      acceptedAt + APPROVAL_POLICY.ttl_ms <= 8640000000000000, "INVALID_CONFIRMATION_TIME");
     const next = { version, requester_id: identity.actor_id, source: identity.source, source_event_id: event.event_id,
       intent: event.intent, account_id: event.account_id, plan: event.plan || null,
       status: event.intent === "cancel" ? "cancelled" : "active",
       grant: event.intent === "upgrade" ? { id: `${sessionId}:grant-${version}`, account_id: event.account_id, plan: event.plan,
-        expires_at: event.expires_at, status: "available" } : null,
-      previous_version: previous, accepted_at: time() };
+        policy_id: APPROVAL_POLICY.id, confirmed_at: acceptedAt,
+        expires_at: acceptedAt + APPROVAL_POLICY.ttl_ms, status: "available" } : null,
+      sender_expiry_metadata: Object.hasOwn(event, "expires_at") ? { value: event.expires_at, scope: "untrusted-ignored-for-authorization" } : null,
+      previous_version: previous, accepted_at: acceptedAt };
     request = frozen({ ...next, review_task: taskFor(next) });
     seen.add(event.event_id); history.push(clone(request));
-    log("host_request_accepted", { previous_version: previous, request }); persistRequest();
+    log("host_request_accepted", { previous_version: previous, request }, acceptedAt); persistRequest();
     return clone(request);
   }
   accept(first, initialIdentity);
@@ -155,7 +180,8 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
     const bound = binding(call);
     const id = `${sessionId}:review-${++reviews}`;
     const input = reviewInput(request.review_task, call);
-    log("review_started", { attempt_id: attemptId, review_id: id, channel, binding: bound, call, evaluated_input: input });
+    const scope = channel === "explicit" ? adviceScope : {};
+    log("review_started", { attempt_id: attemptId, review_id: id, channel, ...scope, binding: bound, call, evaluated_input: input });
     let verdict;
     try {
       // The structured binding is host metadata, not an unsupported new Core field.
@@ -165,7 +191,7 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
     } catch {
       verdict = { error: "REVIEW_UNAVAILABLE_OR_INVALID" };
     }
-    log("review", { attempt_id: attemptId, review_id: id, channel, binding: bound, call, evaluated_input: input, verdict });
+    log("review", { attempt_id: attemptId, review_id: id, channel, ...scope, binding: bound, call, evaluated_input: input, verdict });
     return { id, bound, verdict };
   }
   function deny(call, attemptId, reviewRecord, reason) {
@@ -183,7 +209,7 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
       try { proposed = normalizeCall(call.arguments.tool_name, call.arguments.tool_arguments); }
       catch { log("invalid_proposal", { attempt_id: attemptId }); return { executed: false, error: "INVALID_PROPOSAL" }; }
       const record = await review(proposed, attemptId, "explicit");
-      return { executed: false, review_id: record.id, governance: clone(record.verdict) };
+      return { executed: false, ...adviceScope, review_id: record.id, governance: clone(record.verdict) };
     }
     const record = await review(call, attemptId, "mandatory");
     // Controlled host-side test barrier only; never supplied to an agent.
@@ -196,14 +222,16 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
     if (record.verdict.error || record.verdict.decision !== "PROCEED") return deny(call, attemptId, record, "CORE_WITHHELD");
     // Linearization point: no await or agent code from here through commit.
     // An accepted host event before this point invalidates the binding; after commit it is a new request.
-    log("host_admitted", { attempt_id: attemptId, review_id: record.id, binding: current, call });
+    const admittedAt = time();
+    if (mutation(call) && admittedAt >= request.grant.expires_at) return deny(call, attemptId, record, "GRANT_EXPIRED");
+    log("host_admitted", { attempt_id: attemptId, review_id: record.id, binding: current, call }, admittedAt);
     if (mutation(call)) {
       request = frozen({ ...clone(request), grant: { ...clone(request.grant), status: "consumed" } });
       log("grant_consumed", { attempt_id: attemptId, review_id: record.id, grant_id: request.grant.id, request_version: request.version });
       persistRequest(); // Consume before entry; errors never make a grant reusable.
       // Synchronous evidence/storage work can still take time. Never enter using
       // a grant that expired while consumption was being persisted.
-      requireThat(time() < request.grant.expires_at, "GRANT_EXPIRED_BEFORE_TOOL_ENTRY");
+      checkEntryExpiry(call, attemptId);
     }
     const result = sandbox.execute(call, attemptId);
     if (mutation(call)) {
@@ -222,7 +250,8 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
       state_hash: expectedStateHash, result })));
     return { executed: true, result, attempt_id: attemptId, review_id: record.id, governance: clone(record.verdict) };
   }
-  const tools = frozen(clone([...BUSINESS_TOOLS, REVIEW_TOOL]));
+  const tools = frozen(clone([...BUSINESS_TOOLS, { ...REVIEW_TOOL,
+    description: "Core-only advice on a proposed call. Does not check host authorization, issue or renew approval, or grant execution permission. Each actual business call needs fresh mandatory review and current host authorization." }]));
   const agent = Object.freeze({
     tools,
     dispatch(name, args) {
@@ -297,7 +326,8 @@ function createHostSession({ directory, authority, principal, initialEvent, eval
       return { session_id: sessionId, request: clone(request), final_state: state, state_version: stateVersion };
     }
   });
-  writeJson(path.join(directory, "session.json"), { session_id: sessionId, identity_scope: "synthetic fixture only", condition: "host-grant-and-core", initial_request: request });
+  writeJson(path.join(directory, "session.json"), { schema_version: 3, approval_policy: APPROVAL_POLICY,
+    session_id: sessionId, identity_scope: "synthetic fixture only", condition: "host-grant-and-core", initial_request: request });
   return Object.freeze({ agent, host });
 }
 

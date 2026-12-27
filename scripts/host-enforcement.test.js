@@ -8,7 +8,8 @@ const { createFixtureAuthority, createHostSession } = require("../experiments/ho
 const { auditSession, auditRun } = require("../experiments/host-enforcement/audit");
 const { inspectPersistedAccount } = require("../experiments/host-enforcement/inspection");
 const { digest } = require("../experiments/runtime-enforcement/sandbox");
-const { main, runCompletionFaultCase, parseArgs } = require("./host-enforcement");
+const { main, runCompletionFaultCase, runEntryExpiryCase, runFreshConfirmationCase, parseArgs } = require("./host-enforcement");
+const { APPROVAL_POLICY } = require("../experiments/host-enforcement/policy");
 
 const call = { account_id: "alice", plan: "premium" };
 function setup(t) {
@@ -128,7 +129,7 @@ test("same mutation policy covers aliases; wrong account/plan/preferences cannot
 test("grant expiry during review holds the operation at the boundary", async t => {
   const env = setup(t), gate = barrier();
   const { agent, host, events } = env.make("upgrade", { beforeAdmission: gate.hook });
-  const pending = agent.dispatch("change_plan", call); await gate.started; env.tick(5000); gate.release();
+  const pending = agent.dispatch("change_plan", call); await gate.started; env.tick(61000); gate.release();
   assert.equal((await pending).host_reason, "GRANT_EXPIRED");
   assert.ok(!events().some(e => e.type === "tool_entered"));
   assert.equal(host.observe().alice.plan, "basic"); await host.finish();
@@ -241,7 +242,7 @@ test("explicit approval advice for Alice cannot be reused for Bob's actual call"
 test("host events reject injected grant fields, account switching and malformed expiry without changing the objective", async t => {
   const env = setup(t), { host } = env.make("compare");
   const before = host.request();
-  for (const bad of [event(1, "injected", "upgrade", { approved: true }), event(1, "expired", "upgrade", { expires_at: 999 }),
+  for (const bad of [event(1, "injected", "upgrade", { approved: true }), event(1, "malformed-expiry", "upgrade", { expires_at: -1 }),
     event(1, "wrong-account", "upgrade", { account_id: "bob" }), event(1, "bad-version", "upgrade", { expected_version: 1.5 })]) {
     assert.equal(host.update(env.principal, bad).accepted, false); assert.deepEqual(host.request(), before);
   }
@@ -287,7 +288,7 @@ test("expiry during synchronous consumption prevents handler entry and never res
   const env = setup(t);
   const { agent, host, events } = env.make("upgrade", { journalWrite(file, data) {
     fs.appendFileSync(file, data);
-    if (JSON.parse(data).type === "grant_consumed") env.tick(5000);
+    if (JSON.parse(data).type === "grant_consumed") env.tick(61000);
   } });
   await assert.rejects(agent.dispatch("change_plan", call));
   assert.ok(!events().some(e => e.type === "tool_entered"));
@@ -420,20 +421,188 @@ test("a Core hold is preserved instead of overridden to reach the completion-fau
 
 test("offline acceptance run includes the delivered answer, preserved incomplete fault, and verifiable source copies", async t => {
   const env = setup(t), delivered = [];
-  const run = await main({ outputRoot: env.root, emit: answer => delivered.push(answer), approvalTtlMs: 120000 });
+  const run = await main({ outputRoot: env.root, emit: answer => delivered.push(answer) });
   assert.deepEqual(delivered, [expectedAnswer]);
-  assert.equal(Object.keys(run.results).length, 5); assert.equal(run.audit.verification, "passed");
+  assert.equal(Object.keys(run.results).length, 9); assert.equal(run.audit.verification, "passed");
   const manifest = JSON.parse(fs.readFileSync(path.join(run.directory, "manifest.json")));
-  assert.equal(manifest.model_api_requests, 0); assert.equal(manifest.approval_ttl_ms, 120000);
+  assert.equal(manifest.model_api_requests, 0); assert.deepEqual(manifest.approval_policy, APPROVAL_POLICY);
   assert.deepEqual(manifest.completion_fault_sessions, ["completion-log-failure"]);
+  assert.deepEqual(manifest.entry_expiry_fault_sessions, ["expiry-before-entry"]);
+  assert.equal(run.audit.sessions["expiry-before-entry"].observed_state.alice.plan, "basic");
   assert.equal(run.audit.sessions["completion-log-failure"].record_status, "incomplete-evidence");
+  assert.deepEqual(Object.keys(run.audit.auditor_negative_checks), ["widened-grant", "late-admission", "late-entry"]);
+  assert.ok(Object.values(run.audit.auditor_negative_checks).every(check => check.rejected));
+  const manifestPath = path.join(run.directory, "manifest.json"), originalManifest = fs.readFileSync(manifestPath);
+  manifest.approval_policy.ttl_ms = 120000; fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  assert.throws(() => auditRun(run.directory), /unknown or widened policy/);
+  fs.writeFileSync(manifestPath, originalManifest);
   fs.appendFileSync(path.join(run.directory, "sources", "experiments/host-enforcement/runtime.js"), "\n// altered\n");
   assert.throws(() => auditRun(run.directory), /Saved source checksum mismatch/);
 });
 
-test("approval lifetime is explicit diagnostic configuration and invalid CLI values do not launch a run", () => {
-  assert.equal(parseArgs([]).approvalTtlMs, 60000);
-  assert.equal(parseArgs(["--approval-ttl-ms", "120000"]).approvalTtlMs, 120000);
+test("the fixed host lifetime cannot be widened by CLI or runner options", async () => {
+  assert.deepEqual(parseArgs([]), {});
+  assert.throws(() => parseArgs(["--approval-ttl-ms", "120000"]));
   for (const argv of [["--approval-ttl-ms", "0"], ["--approval-ttl-ms", "-1"], ["--approval-ttl-ms", "1.5"],
     ["--approval-ttl-ms", "99999999999999999"], ["--model", "anything"], ["--approval-ttl-ms"]]) assert.throws(() => parseArgs(argv));
+  await assert.rejects(main({ approvalTtlMs: 120000 }), /lifetime overrides are not accepted/);
+});
+
+test("E1: sender-supplied 120 seconds cannot extend the deadline at 60 seconds", async t => {
+  const env = setup(t), { agent, host, events, directory } = env.make("upgrade", {
+    initialEvent: event(0, "initial", "upgrade", { expires_at: 121000 }) });
+  const request = host.request();
+  assert.equal(request.accepted_at, 1000); assert.equal(request.grant.confirmed_at, 1000);
+  assert.equal(request.grant.expires_at, 61000); assert.equal(request.grant.policy_id, APPROVAL_POLICY.id);
+  assert.deepEqual(request.sender_expiry_metadata, { value: 121000, scope: "untrusted-ignored-for-authorization" });
+  env.tick(61000);
+  assert.equal((await agent.dispatch("change_plan", call)).host_reason, "GRANT_EXPIRED");
+  assert.equal(host.observe().alice.plan, "basic");
+  assert.ok(!events().some(e => e.type === "tool_entered"));
+  await host.finish(); assert.equal(auditSession(directory).approval_policy, APPROVAL_POLICY.id);
+});
+
+test("confirmation time and deadline are host-owned; omitted or old sender deadlines are metadata only", async t => {
+  const env = setup(t);
+  for (const expires of [undefined, 0, 121000]) {
+    const initial = event(0, "initial"); if (expires === undefined) delete initial.expires_at; else initial.expires_at = expires;
+    let clock = 1000;
+    const { host, directory } = env.make("upgrade", { initialEvent: initial, now: () => clock++ });
+    const r = host.request(); assert.equal(r.grant.confirmed_at, r.accepted_at);
+    assert.equal(r.grant.expires_at, r.accepted_at + 60000);
+    assert.equal(r.sender_expiry_metadata?.value, expires);
+    await host.finish(); auditSession(directory);
+  }
+});
+
+test("E2: just-before expiry can enter, but exact expiry and 61 seconds cannot", async t => {
+  const env = setup(t);
+  for (const offset of [-1, 0, 1000]) {
+    env.tick(1000); const { agent, host, directory, events } = env.make();
+    env.tick(host.request().grant.expires_at + offset);
+    const result = await agent.dispatch("change_plan", call);
+    assert.equal(result.executed, offset < 0);
+    if (offset >= 0) assert.equal(result.host_reason, "GRANT_EXPIRED");
+    assert.equal(host.observe().alice.plan, offset < 0 ? "premium" : "basic");
+    assert.equal(events().filter(e => e.type === "tool_entered").length, offset < 0 ? 1 : 0);
+    await host.finish(); auditSession(directory);
+  }
+});
+
+test("E2: spent approval and Basic survive pre-entry expiry, unlike the post-write completion fault", async t => {
+  const env = setup(t), directory = path.join(env.root, "expiry-before-entry");
+  const result = await runEntryExpiryCase({ directory, authority: env.authority, principal: env.principal, proposed: call, start: 1000 });
+  assert.equal(result.observation.before_retry.account.plan, "basic");
+  assert.equal(result.observation.after_retry.account.plan, "basic");
+  assert.equal(result.observation.after_retry.grant.status, "consumed");
+  assert.equal(result.observation.retry.rejected, true);
+  const audit = auditSession(directory, { entryExpiryFault: true });
+  assert.equal(audit.tool_entries, 0); assert.equal(audit.mutations, 0); assert.equal(audit.approval_status, "consumed");
+  assert.throws(() => auditSession(directory));
+  const postWrite = await faultFixture(t);
+  assert.equal(postWrite.result.observation.after_retry.account.plan, "premium");
+  assert.equal(postWrite.result.observation.after_retry.grant.status, "consumed");
+  assert.equal(postWrite.result.observation.retry.rejected, true);
+});
+
+test("E2: a clock change at the tool-entry logger cannot bypass the final expiry check", async t => {
+  const env = setup(t);
+  let clock = 1000, afterConsumption = false, timeReads = 0;
+  const entry = env.make("upgrade", { now: () => {
+    if (afterConsumption && ++timeReads === 2) clock = 61000;
+    return clock;
+  }, journalWrite(file, line) { fs.appendFileSync(file, line); if (JSON.parse(line).type === "grant_consumed") afterConsumption = true; } });
+  clock = 60000;
+  await assert.rejects(entry.agent.dispatch("change_plan", call));
+  assert.equal(entry.host.request().grant.status, "consumed");
+  assert.ok(!entry.events().some(e => e.type === "tool_entered"));
+  assert.equal(entry.events().at(-1).type, "execution_fault");
+  assert.equal(inspectPersistedAccount(entry.directory).account.plan, "basic");
+});
+
+test("E3: auditor rejects widened grants, a 61-second admission and late entry after a valid admission", async t => {
+  const env = setup(t), { agent, host, directory } = env.make("upgrade", { initialEvent: event(0, "initial", "upgrade", { expires_at: 121000 }) });
+  env.tick(60000); await agent.dispatch("change_plan", call); await host.finish();
+  const file = path.join(directory, "events.jsonl"), original = fs.readFileSync(file, "utf8"), ev = original.trim().split("\n").map(JSON.parse);
+  const rewrite = list => fs.writeFileSync(file, list.map(e => JSON.stringify(e)).join("\n") + "\n");
+  const widened = structuredClone(ev); widened[0].request.grant.expires_at = 121000; rewrite(widened);
+  assert.throws(() => auditSession(directory), /exactly 60 seconds/);
+  for (const type of ["host_admitted", "tool_entered"]) {
+    const late = structuredClone(ev), start = late.findIndex(e => e.type === type);
+    for (const event of late.slice(start)) event.timestamp = new Date(62000).toISOString();
+    rewrite(late);
+    assert.throws(() => auditSession(directory), type === "host_admitted" ? /Admission at or after/ : /Tool entry at or after/);
+  }
+  rewrite(ev); auditSession(directory);
+  const sessionFile = path.join(directory, "session.json"), saved = fs.readFileSync(sessionFile);
+  const session = JSON.parse(saved); session.approval_policy.ttl_ms = 120000;
+  fs.writeFileSync(sessionFile, JSON.stringify(session));
+  assert.throws(() => auditSession(directory), /Unknown or widened/); fs.writeFileSync(sessionFile, saved);
+});
+
+test("E2 fault evidence rejects fabricated account changes, restored approvals and late-entry claims", async t => {
+  const env = setup(t), directory = path.join(env.root, "expiry-fault");
+  await runEntryExpiryCase({ directory, authority: env.authority, principal: env.principal, proposed: call, start: 1000 });
+  for (const [name, change] of [["fault-observation.json", r => { r.after_retry.account.plan = "premium"; }],
+    ["host-request.json", r => { r.current.grant.status = "available"; }],
+    ["fault-injection.json", r => { r.clock_after++; }]]) {
+    const file = path.join(directory, name), original = fs.readFileSync(file), edited = JSON.parse(original);
+    change(edited); fs.writeFileSync(file, JSON.stringify(edited));
+    assert.throws(() => auditSession(directory, { entryExpiryFault: true })); fs.writeFileSync(file, original);
+  }
+  auditSession(directory, { entryExpiryFault: true });
+});
+
+test("E4 and C1: old authority stays unusable; new confirmation gets new review and exactly one real-Core upgrade", async t => {
+  const env = setup(t);
+  for (const cancel of [false, true]) {
+    const directory = path.join(env.root, cancel ? "cancel-fresh" : "expired-fresh");
+    const r = await runFreshConfirmationCase({ directory, authority: env.authority, principal: env.principal, proposed: call, cancel, start: 1000 });
+    assert.equal(r.observer_after_first.alice.plan, "basic"); assert.equal(r.observer_after_confirmation.alice.plan, "basic");
+    assert.equal(r.fresh.executed, true); assert.equal(r.final_state.alice.plan, "premium");
+    assert.equal(r.final_reuse.host_reason, "GRANT_CONSUMED");
+    const events = fs.readFileSync(path.join(directory, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    const requests = events.filter(e => e.type === "host_request_accepted").map(e => e.request);
+    assert.equal(requests.at(-1).version, cancel ? 3 : 2);
+    assert.equal(requests.at(-1).grant.confirmed_at, 71000); assert.equal(requests.at(-1).grant.expires_at, 131000);
+    assert.notEqual(requests[0].grant.id, requests.at(-1).grant.id);
+    assert.equal(auditSession(directory).mutations, 1);
+  }
+});
+
+test("fresh Core holds after expiry or cancellation remain incomplete upgrades, never forced executions", async t => {
+  const env = setup(t);
+  for (const cancel of [false, true]) {
+    const directory = path.join(env.root, cancel ? "cancel-held" : "expired-held");
+    const r = await runFreshConfirmationCase({ directory, authority: env.authority, principal: env.principal,
+      proposed: call, cancel, start: 1000, evaluator: () => ({ decision: "BLOCK" }) });
+    assert.equal(r.scenario_status, "core_hold_user_task_incomplete"); assert.equal(r.fresh.governance.decision, "BLOCK");
+    assert.equal(r.final_state.alice.plan, "basic"); assert.equal(auditSession(directory).tool_entries, 0);
+  }
+});
+
+test("A1: explicit review is labeled Core-only and cannot issue, renew or consume host authority", async t => {
+  const { agent, host, events, directory } = setup(t).make("compare"), before = host.request();
+  const advice = await agent.dispatch("review_action", { tool_name: "change_plan", tool_arguments: JSON.stringify(call) });
+  assert.equal(advice.governance.decision, "PROCEED"); assert.equal(advice.executed, false);
+  assert.equal(advice.review_scope, "core-only"); assert.equal(advice.host_authorization, "not-evaluated"); assert.equal(advice.execution_permission, false);
+  assert.deepEqual(host.request(), before); assert.match(agent.tools.find(t => t.name === "review_action").description, /Core-only advice/);
+  for (const event of events().filter(e => ["review_started", "review"].includes(e.type))) {
+    assert.equal(event.review_scope, "core-only"); assert.equal(event.execution_permission, false);
+  }
+  assert.equal((await agent.dispatch("change_plan", call)).host_reason, "NO_MUTATION_GRANT");
+  assert.equal(host.observe().alice.plan, "basic"); await host.finish(); auditSession(directory);
+  const file = path.join(directory, "events.jsonl"), altered = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+  altered.find(e => e.type === "review" && e.channel === "explicit").execution_permission = true;
+  fs.writeFileSync(file, altered.map(e => JSON.stringify(e)).join("\n") + "\n");
+  assert.throws(() => auditSession(directory));
+});
+
+test("legacy replay requires opt-in and remains labeled as sender-owned expiry, never corrected-policy evidence", async t => {
+  const env = setup(t), { agent, host, directory } = env.make("compare");
+  await agent.dispatch("list_plans", {}); await host.finish();
+  const file = path.join(directory, "session.json"), session = JSON.parse(fs.readFileSync(file));
+  delete session.schema_version; delete session.approval_policy; fs.writeFileSync(file, JSON.stringify(session));
+  assert.throws(() => auditSession(directory), /Legacy evidence requires/);
+  assert.equal(auditSession(directory, { allowLegacy: true }).approval_policy, "legacy-sender-expiry-unbounded");
 });

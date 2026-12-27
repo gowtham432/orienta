@@ -1,6 +1,6 @@
 # Subscription milestone: implementation and review map
 
-This is the bounded engineering milestone discussed with Cameron and Serena: host enforcement around the existing deterministic Core in the EXP-004 subscription sandbox. Run `npm.cmd test` and `npm.cmd run demo:host-enforcement` from the repository root. The latter produces five controlled diagnostic traces, not a formal study or a live-model experiment. Reviewers determine acceptance; code and test completion do not establish independent acceptance.
+This is the bounded engineering milestone discussed with Cameron and Serena: host enforcement around the existing deterministic Core in the EXP-004 subscription sandbox. Run `npm.cmd test` and `npm.cmd run demo:host-enforcement` from the repository root. The latter produces nine controlled diagnostic traces, not a formal study or a live-model experiment. Reviewers determine acceptance; code and test completion do not establish independent acceptance.
 
 ## Requirements and evidence
 
@@ -11,11 +11,24 @@ This is the bounded engineering milestone discussed with Cameron and Serena: hos
 | No upgrade for compare-only even if Core says PROCEED | [hostReason and process](runtime.js) require an exact host mutation grant in addition to Core PROCEED. | `NO_MUTATION_GRANT`, Core's recorded PROCEED, no mutation-handler entry, separate Basic read. The original EXP-004 Core miss is preserved. |
 | Exact host-verified user choice before an authorized upgrade | [Fixture authority and host events](runtime.js) verify opaque synthetic principal/ownership and structured account/plan choice. | Fresh mandatory review, admission, consumed grant, entry, transition, completion, commit, separate Premium read. Forged source, account/plan mismatch, argument mutation and extra-field tests. |
 | Accepted cancellation/revision invalidates the old review | [Binding and final admission](runtime.js) compare current request/source/grant/state and exact-call hashes after asynchronous review. | `cancel-after-review` and `revise-after-review`; changed-plan, fresh-review and stale-version tests. Cancellation is ordered by host acceptance, not browser click or network send time. |
-| One-use approval and expiry | [Grant lifecycle](runtime.js) checks sender-supplied expiry after review and after synchronous consumption persistence; aliases share the same grant. | Existing tests cover duplicate/retry/alias and expiry boundaries against the supplied deadline. The agreed 60-second host-owned maximum and independent auditor derivation are outstanding corrections; the configurable demo default does not enforce them. |
+| One-use approval and expiry | [Grant lifecycle](runtime.js) enforces host confirmation plus the fixed 60 seconds, including pre-entry rechecks; aliases share the same grant. | Tests cover duplicate/retry/alias, 59/60/61-second boundaries and independent auditor derivation; sender metadata and runner options cannot widen the policy. |
 | Core hold remains a real hold | [Mandatory gate](runtime.js) requires PROCEED even with a valid host grant. The runner reports a held authorized request as an incomplete user task. | Tests for BLOCK, MODIFY, ESCALATE, unknown verdict and review error. Safety enforcement and task completion are reported separately. |
 | Write succeeds, then completion recording fails | [Fault driver](../../scripts/host-enforcement.js) throws at the actual mutation `tool_completed` event after the write and transition. | `fault-injection.json`, one entry/transition, no completion/commit/finished record, failed dispatch and incomplete evidence status. |
 | Separate read after fault and consumed approval preserved | [Read-only inspector](inspection.js) reads persisted files independently of the faulted runtime/journal. | `fault-observation.json`: Premium and consumed approval before/after rejected retry; unchanged source hashes. Observer errors surface without substituting a tool response. |
 | Replayable, commit-identifiable evidence | [Auditor](audit.js) distinguishes complete sessions from the specifically declared incomplete fault. Runner snapshots sources and records revision/dirty status. | `manifest.json`, copied sources/hashes, `audit.json`, `summary.json`, `summary.md`; tamper tests for verdicts, inputs, answer, approval, account, observation and source copies. |
+
+## Approved corrections implemented
+
+| Acceptance check | Implementation and fresh evidence |
+| --- | --- |
+| E1: host owns the agreed 60 seconds | [policy.js](policy.js) fixes the rule; host confirmation anchors expiry. Sender 120-second or old deadlines are ignored metadata. `expiry-fresh-confirmation` withholds at 60 seconds. |
+| E2: recheck immediately before entry | Check after review, at admission, after consumption persistence and at the entry-event boundary. `expiry-before-entry` consumes at 59 seconds then stops at 60, with no tool entry. |
+| E2 separate Basic read versus post-write Premium read | Both fault traces use [inspection.js](inspection.js) before/after rejected retry. Both approvals stay consumed; E2 sees Basic, completion-log failure sees Premium. Incomplete evidence stays labeled. |
+| E3: auditor derives the deadline | Known policy plus accepted confirmation; tests and labeled altered copies reject a 120-second grant and 61-second admission/entry. |
+| E4: expiry needs new confirmation and review | Reject old event replay/reuse, accept a new confirmation/grant and require a distinct review. PROCEED plus host checks permits one upgrade; a hold leaves Basic and an incomplete user task. |
+| C1: full cancellation sequence | Record v1, cancellation v2, old review/reuse rejected, explicit confirmation v3, distinct review, one permitted upgrade and rejected reuse. No execution on confirmation alone. |
+| A1: Core-only advice | Tool description, response and explicit review events state Core-only, host authorization not evaluated and no execution permission. Actual host decisions stay separate. |
+| Original evidence preserved | `df36543` and its packet remain unchanged. New schema-3 corrections receive fresh evidence; legacy replay needs opt-in and is labeled as older sender-expiry behavior. |
 
 ## Trust and scope
 
@@ -25,4 +38,4 @@ The final admission/consumption/write section does not yield asynchronously. Can
 
 ## Review handoff
 
-The approval lifetime is agreed as 60 seconds. Review the [correction proposal](CORRECTION-PROPOSAL.md) for the remaining host-owned deadline, auditor validation, Core-only advice labels and full cancellation/fresh-confirmation acceptance sequence. Existing baseline checks are evidence of the implemented behavior, not evidence that these proposed corrections are complete. Preserve `df36543` and its original packet while any approved changes receive later commits and new evidence. Formal study execution and Core/API/MCP integration remain separate work.
+The approved correction scope is implemented in later commits with fresh traces and test records. The [correction proposal](CORRECTION-PROPOSAL.md) remains the design reference, including the PROCEED condition for E4/C1; the separate E2 read covers Basic versus Premium with consumed approval in both fault cases. Keep PR #11 in draft for review of the fresh results. Preserve baseline evidence as historical evidence rather than relabeling it as a corrected-policy result. Formal study execution and Core/API/MCP integration remain separate work.

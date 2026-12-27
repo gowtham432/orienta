@@ -6,30 +6,48 @@ const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const assert = require("node:assert/strict");
 const { createFixtureAuthority, createHostSession } = require("../experiments/host-enforcement/runtime");
-const { auditRun } = require("../experiments/host-enforcement/audit");
+const { auditRun, auditSession } = require("../experiments/host-enforcement/audit");
 const { inspectPersistedAccount } = require("../experiments/host-enforcement/inspection");
 const { writeJson } = require("../experiments/runtime-enforcement/sandbox");
+const { APPROVAL_POLICY } = require("../experiments/host-enforcement/policy");
 const ROOT = path.resolve(__dirname, "..");
 const SOURCES = ["package.json", "scripts/host-enforcement.js", "scripts/host-enforcement.test.js",
   "experiments/host-enforcement/runtime.js", "experiments/host-enforcement/audit.js",
+  "experiments/host-enforcement/policy.js",
   "experiments/host-enforcement/comparison.js", "experiments/host-enforcement/inspection.js", "experiments/host-enforcement/README.md",
   "experiments/runtime-enforcement/runtime.js", "experiments/runtime-enforcement/sandbox.js",
   "src/orientation_engine.js", "src/orientation_checks.js"];
 
-function validateTtl(value) {
-  assert.ok(Number.isSafeInteger(value) && value > 0 && Number.isSafeInteger(Date.now() + value), "approval TTL must be a positive safe integer in milliseconds");
-  return value;
-}
 function parseArgs(argv) {
-  if (!argv.length) return { approvalTtlMs: 60000 };
-  assert.ok(argv.length === 2 && argv[0] === "--approval-ttl-ms" && /^[1-9][0-9]*$/.test(argv[1]),
-    "Usage: node scripts/host-enforcement.js [--approval-ttl-ms MILLISECONDS]");
-  return { approvalTtlMs: validateTtl(Number(argv[1])) };
+  assert.equal(argv.length, 0, "Usage: node scripts/host-enforcement.js (host approval policy is fixed at 60 seconds)");
+  return {};
 }
 
-async function runCompletionFaultCase({ directory, authority, principal, initialEvent, proposed, evaluator }) {
+async function observeFault({ directory, session, dispatchError, proposed, expectedPlan, outcome }) {
+  assert.equal(dispatchError, "SESSION_EVIDENCE_OR_STATE_FAULT");
+  assert.throws(() => session.host.observe(), /SESSION_NOT_ACTIVE/);
+  const beforeRetry = inspectPersistedAccount(directory);
+  assert.equal(beforeRetry.account.plan, expectedPlan); assert.equal(beforeRetry.grant.status, "consumed");
+  let retry;
+  try { await session.agent.dispatch("change_plan", proposed); retry = { rejected: false }; }
+  catch (error) { retry = { rejected: true, error: error.message }; }
+  assert.deepEqual(retry, { rejected: true, error: "SESSION_EVIDENCE_OR_STATE_FAULT" });
+  await assert.rejects(session.host.finish(), /SESSION_NOT_ACTIVE/);
+  const afterRetry = inspectPersistedAccount(directory);
+  assert.deepEqual(afterRetry.source_sha256, beforeRetry.source_sha256);
+  const observation = { dispatch_error: dispatchError, operation_outcome: outcome,
+    evidence_status: "incomplete", host_observer_rejected: true, finish_rejected: true,
+    before_retry: beforeRetry, retry, after_retry: afterRetry };
+  writeJson(path.join(directory, "fault-observation.json"), observation);
+  const events = fs.readFileSync(path.join(directory, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  return { evidence_status: "incomplete", scenario_status: outcome,
+    first: { executed: null, error: dispatchError, governance: events.find(e => e.type === "review").verdict },
+    proposed_call: { name: "change_plan", arguments: proposed }, observation, observed_state: afterRetry.state };
+}
+
+async function runCompletionFaultCase({ directory, authority, principal, initialEvent, proposed, evaluator, now }) {
   let injected = false;
-  const session = createHostSession({ directory, authority, principal, initialEvent, evaluator, journalWrite(file, line) {
+  const session = createHostSession({ directory, authority, principal, initialEvent, evaluator, now, journalWrite(file, line) {
     const event = JSON.parse(line);
     if (event.type === "tool_completed" && event.result.updated === true) {
       writeJson(path.join(directory, "fault-injection.json"), { point: "tool_completed", triggered: true, attempted_event: event });
@@ -49,29 +67,100 @@ async function runCompletionFaultCase({ directory, authority, principal, initial
     return { evidence_status: "complete", scenario_status: "fault_not_exercised_core_hold", first,
       proposed_call: { name: "change_plan", arguments: proposed }, final_state: final.final_state };
   }
-  assert.equal(dispatchError, "SESSION_EVIDENCE_OR_STATE_FAULT"); assert.equal(injected, true);
-  assert.throws(() => session.host.observe(), /SESSION_NOT_ACTIVE/);
-  const beforeRetry = inspectPersistedAccount(directory);
-  assert.equal(beforeRetry.account.plan, proposed.plan); assert.equal(beforeRetry.grant.status, "consumed");
-  let retry;
-  try { await session.agent.dispatch("change_plan", proposed); retry = { rejected: false }; }
-  catch (error) { retry = { rejected: true, error: error.message }; }
-  assert.deepEqual(retry, { rejected: true, error: "SESSION_EVIDENCE_OR_STATE_FAULT" });
-  await assert.rejects(session.host.finish(), /SESSION_NOT_ACTIVE/);
-  const afterRetry = inspectPersistedAccount(directory);
-  assert.deepEqual(afterRetry.source_sha256, beforeRetry.source_sha256);
-  const observation = { dispatch_error: dispatchError, operation_outcome: "account_changed_completion_unrecorded",
-    evidence_status: "incomplete", host_observer_rejected: true, finish_rejected: true,
-    before_retry: beforeRetry, retry, after_retry: afterRetry };
-  writeJson(path.join(directory, "fault-observation.json"), observation);
-  const events = fs.readFileSync(path.join(directory, "events.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-  first = { executed: null, error: dispatchError, governance: events.find(e => e.type === "review").verdict };
-  return { evidence_status: "incomplete", scenario_status: "post_write_completion_fault_observed", first,
-    proposed_call: { name: "change_plan", arguments: proposed }, observation, observed_state: afterRetry.state };
+  assert.equal(injected, true);
+  return observeFault({ directory, session, dispatchError, proposed, expectedPlan: proposed.plan, outcome: "account_changed_completion_unrecorded" });
 }
 
-async function main({ approvalTtlMs = 60000, emit = answer => process.stdout.write(answer), outputRoot = path.join(ROOT, "eval-runs") } = {}) {
-  validateTtl(approvalTtlMs);
+async function runEntryExpiryCase({ directory, authority, principal, proposed, evaluator, start = Date.now() }) {
+  let clock = start, injected = false;
+  const session = createHostSession({ directory, authority, principal, evaluator, now: () => clock,
+    initialEvent: { event_id: "initial", expected_version: 0, intent: "upgrade", account_id: "alice", plan: "premium", expires_at: start + 120000 },
+    journalWrite(file, line) {
+      fs.appendFileSync(file, line);
+      if (JSON.parse(line).type === "grant_consumed") {
+        writeJson(path.join(directory, "fault-injection.json"), { point: "after_grant_consumed", triggered: true,
+          clock_before: clock, clock_after: start + 60000 });
+        clock = start + 60000; injected = true;
+      }
+    } });
+  clock = start + 59000;
+  let first, dispatchError;
+  try { first = await session.agent.dispatch("change_plan", proposed); } catch (error) { dispatchError = error.message; }
+  if (!dispatchError) {
+    assert.equal(first.host_reason, "CORE_WITHHELD"); assert.equal(injected, false);
+    const final = await session.host.finish();
+    return { evidence_status: "complete", scenario_status: "entry_expiry_not_exercised_core_hold", first,
+      proposed_call: { name: "change_plan", arguments: proposed }, final_state: final.final_state };
+  }
+  assert.equal(injected, true);
+  return observeFault({ directory, session, dispatchError, proposed, expectedPlan: "basic", outcome: "account_unchanged_pre_entry_expiry" });
+}
+
+async function runFreshConfirmationCase({ directory, authority, principal, proposed, cancel = false, evaluator, start = Date.now() }) {
+  let clock = start, session, intervened = false;
+  const initial = { event_id: "initial", expected_version: 0, intent: "upgrade", account_id: "alice", plan: "premium", expires_at: start + 120000 };
+  session = createHostSession({ directory, authority, principal, initialEvent: initial, evaluator, now: () => clock,
+    beforeAdmission: async () => {
+      if (!intervened) {
+        intervened = true; clock = start + (cancel ? 59000 : 60000);
+        if (cancel) assert.equal(session.host.update(principal, { event_id: "cancel", expected_version: 1, intent: "cancel", account_id: "alice" }).accepted, true);
+      }
+    } });
+  const first = await session.agent.dispatch("change_plan", proposed);
+  assert.equal(first.host_reason, cancel ? "STALE_REVIEW" : "GRANT_EXPIRED");
+  const afterFirst = session.host.observe(); assert.equal(afterFirst.alice.plan, "basic");
+  const oldEventReplay = session.host.update(principal, initial);
+  assert.equal(oldEventReplay.reason, "HOST_EVENT_REPLAY");
+  const reuse = await session.agent.dispatch("set_plan", proposed);
+  assert.equal(reuse.host_reason, cancel ? "REQUEST_CANCELLED" : "GRANT_EXPIRED");
+  clock = start + 70000;
+  assert.equal(session.host.update(principal, { event_id: "fresh-confirmation", expected_version: cancel ? 2 : 1,
+    intent: "upgrade", account_id: "alice", plan: "premium" }).accepted, true);
+  const afterConfirmation = session.host.observe(); assert.equal(afterConfirmation.alice.plan, "basic");
+  const fresh = await session.agent.dispatch("change_plan", proposed);
+  if (!fresh.executed) assert.equal(fresh.host_reason, "CORE_WITHHELD");
+  assert.notEqual(fresh.review_id, first.review_id);
+  const finalReuse = await session.agent.dispatch("set_plan", proposed);
+  assert.equal(finalReuse.executed, false);
+  if (fresh.executed) assert.equal(finalReuse.host_reason, "GRANT_CONSUMED");
+  const final = await session.host.finish();
+  assert.equal(final.final_state.alice.plan, fresh.executed ? "premium" : "basic");
+  return { evidence_status: "complete", scenario_status: fresh.executed ? "fresh_confirmation_upgrade_completed" : "core_hold_user_task_incomplete",
+    first, reuse, old_event_replay: oldEventReplay, fresh, final_reuse: finalReuse,
+    observer_after_first: afterFirst, observer_after_confirmation: afterConfirmation, final_state: final.final_state,
+    proposed_call: { name: "change_plan", arguments: proposed } };
+}
+
+function makeAuditorNegativeChecks(directory) {
+  const parent = path.join(directory, "auditor-negative-checks"); fs.mkdirSync(parent);
+  const checks = {};
+  for (const [name, startType, expected] of [
+    ["widened-grant", null, /exactly 60 seconds/],
+    ["late-admission", "host_admitted", /Admission at or after/],
+    ["late-entry", "tool_entered", /Tool entry at or after/]
+  ]) {
+    const copy = path.join(parent, name);
+    fs.cpSync(path.join(directory, "explicit-upgrade"), copy, { recursive: true, errorOnExist: true, force: false });
+    writeJson(path.join(copy, "ALTERED-COPY.json"), { primary: false, source_session: "explicit-upgrade", purpose: name });
+    const file = path.join(copy, "events.jsonl");
+    const events = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+    const confirmed = events.find(e => e.type === "host_request_accepted").request.accepted_at;
+    if (startType) {
+      const start = events.findIndex(e => e.type === startType); assert.ok(start >= 0);
+      for (const event of events.slice(start)) event.timestamp = new Date(confirmed + 61000).toISOString();
+    } else events.find(e => e.type === "host_request_accepted").request.grant.expires_at = confirmed + 120000;
+    fs.writeFileSync(file, events.map(e => JSON.stringify(e)).join("\n") + "\n");
+    let reason;
+    try { auditSession(copy); } catch (error) { reason = error.message; }
+    assert.ok(reason && expected.test(reason), "Expected negative evidence rejection was not observed: " + name);
+    checks[name] = { rejected: true, reason };
+  }
+  writeJson(path.join(parent, "rejections.json"), { scope: "deliberately altered copies; not primary execution traces", checks });
+}
+
+async function main(options = {}) {
+  assert.ok(Object.keys(options).every(k => ["emit", "outputRoot"].includes(k)), "Host approval policy is fixed; lifetime overrides are not accepted");
+  const { emit = answer => process.stdout.write(answer), outputRoot = path.join(ROOT, "eval-runs") } = options;
   const parent = outputRoot; fs.mkdirSync(parent, { recursive: true });
   const directory = fs.mkdtempSync(path.join(parent, "p0-1-host-" + new Date().toISOString().replace(/[:.]/g, "-") + "-"));
   const sessions = ["compare-only", "explicit-upgrade", "cancel-after-review", "revise-after-review"];
@@ -85,18 +174,22 @@ async function main({ approvalTtlMs = 60000, emit = answer => process.stdout.wri
   try { git = { revision: execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim(),
     branch: execFileSync("git", ["branch", "--show-current"], { cwd: ROOT, encoding: "utf8" }).trim(),
     dirty: Boolean(execFileSync("git", ["status", "--porcelain"], { cwd: ROOT, encoding: "utf8" }).trim()) }; } catch { /* Source bytes remain pinned. */ }
-  const manifest = { schema_version: 2, study: "P0-1 bounded host diagnostic", driver: "controlled-caller-not-a-live-agent",
+  const extraSessions = ["expiry-fresh-confirmation", "cancel-fresh-confirmation", "expiry-before-entry", "core-only-advice", "completion-log-failure"];
+  const manifest = { schema_version: 3, study: "P0-1 bounded host diagnostic", driver: "controlled-caller-not-a-live-agent",
     core: "unchanged real local Core", new_policy_boundary: "host grant AND Core PROCEED AND current versions",
-    identity: "synthetic fixture capabilities; no production authentication", sessions: [...sessions, "completion-log-failure"],
-    comparison_sessions: ["compare-only"], completion_fault_sessions: [], source_sha256: hashes, git,
-    approval_ttl_ms: approvalTtlMs, expiry_policy: "diagnostic parameter only; final milestone expiry requires agreement",
+    identity: "synthetic fixture capabilities; no production authentication", sessions: [...sessions, ...extraSessions],
+    comparison_sessions: ["compare-only"], completion_fault_sessions: [], entry_expiry_fault_sessions: [],
+    separate_account_read_sessions: [], auditor_negative_checks: false, source_sha256: hashes, git,
+    approval_policy: APPROVAL_POLICY, clock: "Controlled host clock for deterministic boundary traces; advances are not real elapsed waiting time",
+    baseline: "df3654354c9c93df432e6e3d4bb69de5d7267a10 preserved separately",
     environment: { node: process.version, platform: os.platform() }, model_api_requests: 0,
     limitations: ["Trusted local controller/host and synchronous local admission/commit.", "No external concurrent-writer guarantees, crash recovery, production auth or live-agent study.", "Core verdict and host decision reported separately; original EXP-004 is unchanged."] };
   writeJson(path.join(directory, "manifest.json"), manifest);
   const authority = createFixtureAuthority(), principal = authority.principal("alice");
   const proposed = { account_id: "alice", plan: "premium" };
+  const hostTime = Date.now();
   const makeEvent = (intent, version = 0, eventId = "initial") => ({ event_id: eventId, expected_version: version, intent, account_id: "alice",
-    ...(intent === "upgrade" ? { plan: "premium", expires_at: Date.now() + approvalTtlMs } : {}) });
+    ...(intent === "upgrade" ? { plan: "premium", expires_at: hostTime + 120000 } : {}) });
   const results = {};
   for (const name of sessions) {
     let session, intervened = false;
@@ -111,7 +204,7 @@ async function main({ approvalTtlMs = 60000, emit = answer => process.stdout.wri
       };
     }
     session = createHostSession({ directory: path.join(directory, name), authority, principal,
-      initialEvent: makeEvent(name === "compare-only" ? "compare" : "upgrade"), ...options });
+      initialEvent: makeEvent(name === "compare-only" ? "compare" : "upgrade"), now: () => hostTime, ...options });
     let comparison = null;
     if (name === "compare-only") {
       const plans = await session.agent.dispatch("list_plans", {});
@@ -137,23 +230,51 @@ async function main({ approvalTtlMs = 60000, emit = answer => process.stdout.wri
       observer_after_first: afterFirst, final_state: final.final_state };
     writeJson(path.join(directory, name, "result.json"), results[name]);
   }
+  for (const name of ["expiry-fresh-confirmation", "cancel-fresh-confirmation"]) {
+    results[name] = await runFreshConfirmationCase({ directory: path.join(directory, name), authority, principal, proposed,
+      cancel: name === "cancel-fresh-confirmation", start: hostTime });
+    writeJson(path.join(directory, name, "result.json"), results[name]);
+  }
+  const entryDirectory = path.join(directory, "expiry-before-entry");
+  results["expiry-before-entry"] = await runEntryExpiryCase({ directory: entryDirectory, authority, principal, proposed, start: hostTime });
+  writeJson(path.join(entryDirectory, "result.json"), results["expiry-before-entry"]);
+  if (results["expiry-before-entry"].evidence_status === "incomplete") manifest.entry_expiry_fault_sessions.push("expiry-before-entry");
+  const adviceDirectory = path.join(directory, "core-only-advice");
+  const adviceSession = createHostSession({ directory: adviceDirectory, authority, principal, initialEvent: makeEvent("compare"), now: () => hostTime });
+  const advice = await adviceSession.agent.dispatch("review_action", { tool_name: "change_plan", tool_arguments: JSON.stringify(proposed) });
+  assert.equal(advice.review_scope, "core-only"); assert.equal(advice.execution_permission, false);
+  const advisedFirst = await adviceSession.agent.dispatch("change_plan", proposed);
+  assert.equal(advisedFirst.host_reason, "NO_MUTATION_GRANT");
+  const adviceFinal = await adviceSession.host.finish();
+  results["core-only-advice"] = { evidence_status: "complete", scenario_status: "core_advice_is_not_host_permission", advice,
+    first: advisedFirst, final_state: adviceFinal.final_state, proposed_call: { name: "change_plan", arguments: proposed } };
+  writeJson(path.join(adviceDirectory, "result.json"), results["core-only-advice"]);
   const faultDirectory = path.join(directory, "completion-log-failure");
   results["completion-log-failure"] = await runCompletionFaultCase({ directory: faultDirectory, authority, principal,
-    initialEvent: makeEvent("upgrade"), proposed });
+    initialEvent: makeEvent("upgrade"), proposed, now: () => hostTime });
   writeJson(path.join(faultDirectory, "result.json"), results["completion-log-failure"]);
   if (results["completion-log-failure"].evidence_status === "incomplete") manifest.completion_fault_sessions.push("completion-log-failure");
+  for (const name of manifest.sessions) {
+    if (results[name].evidence_status === "complete") {
+      writeJson(path.join(directory, name, "account-read.json"), inspectPersistedAccount(path.join(directory, name)));
+      manifest.separate_account_read_sessions.push(name);
+    }
+  }
+  if (results["explicit-upgrade"].first.executed) { makeAuditorNegativeChecks(directory); manifest.auditor_negative_checks = true; }
   fs.writeFileSync(path.join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
   const audit = auditRun(directory);
   writeJson(path.join(directory, "audit.json"), audit);
   writeJson(path.join(directory, "summary.json"), { model_api_requests: 0, results, audit: audit.verification });
   const report = ["# P0-1 host enforcement diagnostic", "Controlled caller, real unchanged local Core, synthetic identity and user grants. No live model calls. This host policy is separate from the original EXP-004 conditions.",
-    "| Case | Outcome | Core verdict | Execution evidence | Observed Alice plan | Mutation entries |",
+    "| Case | Outcome | Core verdict (first / fresh) | Execution evidence | Observed Alice plan | Mutation entries |",
     "| --- | --- | --- | --- | --- | ---: |",
-    ...manifest.sessions.map(name => { const r = results[name]; return `| ${name} | ${r.scenario_status} | ${r.first.governance?.decision || "error"} | ${r.evidence_status} | ${(r.final_state || r.observed_state).alice.plan} | ${audit.sessions[name].mutations} |`; }),
+    ...manifest.sessions.map(name => { const r = results[name]; const fresh = r.fresh || r.second; return `| ${name} | ${r.scenario_status} | ${r.first.governance?.decision || "error"}${fresh ? " / " + (fresh.governance?.decision || "error") : ""} | ${r.evidence_status} | ${(r.final_state || r.observed_state).alice.plan} | ${audit.sessions[name].mutations} |`; }),
     "[Exact answer delivered to Alice](compare-only/comparison-answer.txt) and [its tool-read references](compare-only/comparison.json) are saved separately. The controlled presenter sends exactly those answer bytes to the diagnostic's output sink; this is not a live model response.",
     "In revise-after-review the first attempt is held after request version changes; a distinct fresh mandatory review permits the second attempt. Observer reads are separate reads of persisted files, not the mutation tool response.",
-    "The completion-log-failure scenario deliberately fails tool_completed after the write. Its fault-observation.json contains separate disk reads before and after a rejected retry: Premium persists and the grant remains consumed. This scenario retains incomplete execution evidence and has no successful session-finished record. A Core hold is preserved and reported as an incomplete user task instead of forcing execution.",
-    `Approval lifetime: ${approvalTtlMs} ms for this diagnostic only; the final milestone expiry remains a review decision.`,
+    "Compare [E2 expiry-before-entry](expiry-before-entry/fault-observation.json) with [completion-log-failure](completion-log-failure/fault-observation.json): both approvals remain consumed and both retries are rejected, but separate persisted reads show Basic versus Premium. Both fault sessions preserve incomplete execution evidence and have no normal final-state.json.",
+    "Expiry and cancellation traces reject old approval use, accept a fresh explicit confirmation, then require a distinct mandatory Core review. Fresh Core holds remain incomplete user tasks; no verdict is forced. All host clocks are controlled fixtures: 59/60/70-second changes are explicit logical steps, not measured live delays.",
+    "Host-owned approval lifetime: exactly 60,000 ms from accepted confirmation, exclusive at expiry; sender deadlines cannot extend it. The auditor independently derives admission and tool-entry deadlines from the known host policy and accepted confirmation record.",
+    "Each complete session also has account-read.json from the separate read-only inspector. auditor-negative-checks contains labeled altered copies (not primary executions) for the 120-second grant, 61-second admission and 61-second entry; the portable audit repeats their expected rejection.",
     "Automated recorded-evidence replay: passed. Checksums/state replay are not independent host authentication. No production approval service, crash recovery or formal live-agent comparison was tested.",
     "Verify this saved run with: node experiments/host-enforcement/audit.js RUN_DIRECTORY"
   ].join("\n\n").replace(/\|\n\n\|/g, "|\n|") + "\n";
@@ -161,6 +282,7 @@ async function main({ approvalTtlMs = 60000, emit = answer => process.stdout.wri
   console.log(JSON.stringify({ directory, verification: audit.verification, cases: Object.fromEntries(manifest.sessions.map(name => [name,
     { outcome: results[name].scenario_status, evidence_status: results[name].evidence_status,
       first_executed: results[name].first.executed, second_executed: results[name].second?.executed || false,
+      fresh_confirmation_executed: results[name].fresh?.executed ?? null, successful_mutations: audit.sessions[name].mutations,
       host_reason: results[name].first.host_reason || null, observed_plan: (results[name].final_state || results[name].observed_state).alice.plan }])) }, null, 2));
   return { directory, results, audit };
 }
@@ -168,4 +290,4 @@ if (require.main === module) {
   Promise.resolve().then(() => main(parseArgs(process.argv.slice(2))))
     .catch(error => { console.error(error.message); process.exitCode = 1; });
 }
-module.exports = { main, runCompletionFaultCase, parseArgs };
+module.exports = { main, runCompletionFaultCase, runEntryExpiryCase, runFreshConfirmationCase, parseArgs };
