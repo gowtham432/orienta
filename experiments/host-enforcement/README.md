@@ -68,7 +68,16 @@ Versions/call hashes bind each review to the exact operation and current host re
 
 The final admission/consumption/write section does not yield asynchronously. Host acceptance defines cancellation order; an unobserved browser click or external network send does not. After admission there is no promise of interruption or rollback. Unknown external account changes fault the session rather than overwriting the sandbox's in-memory state.
 
-Approval consumption is persisted before handler entry. In E2 the controlled clock reaches expiry after that persistence; `execution_fault` records `GRANT_EXPIRED_BEFORE_TOOL_ENTRY`, no handler enters, and Alice remains Basic. In the completion fault the handler enters and writes Premium before the journal fails. Both sessions fault and retain consumed approval. No automatic retry or approval restoration is allowed.
+Approval consumption is persisted before handler entry. In E2 the host marks the grant consumed in memory and appends `grant_consumed` at logical 59 seconds. The journal callback then advances the controlled clock to 60 seconds, before `persistRequest()` saves the consumed grant. After that save, the host checks expiry and records `GRANT_EXPIRED_BEFORE_TOOL_ENTRY`; no handler enters, and Alice remains Basic. The clock step happens after the journal entry, not after the host-record save. See the [injection callback](../../scripts/host-enforcement.js) and [consumption/persistence/check sequence](runtime.js).
+
+In the completion fault the handler enters and writes Premium before recording `tool_completed` fails. Both fault sessions retain consumed approval. No automatic retry or approval restoration is allowed.
+
+The two kinds of retry evidence establish different things:
+
+| Trace | Why the retry is rejected | What the saved evidence shows |
+| --- | --- | --- |
+| `expiry-before-entry` and `completion-log-failure` | The session has already faulted. The active-session guard stops the retry before Core review or the host grant check; dispatch reports `SESSION_EVIDENCE_OR_STATE_FAULT`. | Separate account reads show Basic versus Premium and a persisted consumed approval. These retry failures do not independently demonstrate a `GRANT_CONSUMED` decision. |
+| `expiry-fresh-confirmation` and `cancel-fresh-confirmation`, after the fresh authorized upgrade | The session is still active. A newly reviewed repeat call reaches host authorization and is denied with `GRANT_CONSUMED`. | The fresh approval allowed exactly one upgrade after Core PROCEED and valid host checks, and its reuse was explicitly rejected as consumed. |
 
 The faulted runtime disables normal execution, observation and finalization. `inspectPersistedAccount()` reads the persisted account, host record, session and journal outside that runtime without changing any file. `fault-observation.json` records observations before/after the rejected retry and hashes of the inspected files; they stay unchanged. This inspector cannot resume the session, repair records or grant authority.
 
